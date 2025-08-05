@@ -46,19 +46,28 @@
   }
 )
 
-;; Item bookings - simplified approach using start/end blocks
-(define-map active-bookings
-  { item-id: uint, rental-id: uint }
-  { start-block: uint, end-block: uint }
+;; Simple booking tracking - one entry per item with latest booking info
+(define-map item-booking-status
+  { item-id: uint }
+  {
+    is-booked: bool,
+    current-rental-id: uint,
+    booked-until-block: uint
+  }
 )
 
 ;; Auto-incrementing counters
 (define-data-var next-item-id uint u1)
 (define-data-var next-rental-id uint u1)
 
-;; Private helper functions
+;; Private helper functions (no interdependencies)
 
-;; Check if two date ranges overlap
+;; Check if current time is within a range
+(define-private (is-block-in-range (current-block uint) (start-block uint) (end-block uint))
+  (and (>= current-block start-block) (<= current-block end-block))
+)
+
+;; Check if two ranges overlap
 (define-private (ranges-overlap (start1 uint) (end1 uint) (start2 uint) (end2 uint))
   (and (<= start1 end2) (<= start2 end1))
 )
@@ -86,6 +95,16 @@
         damage-deposit: damage-deposit,
         is-active: true,
         usage-rules: usage-rules
+      }
+    )
+
+    ;; Initialize booking status
+    (map-set item-booking-status
+      { item-id: item-id }
+      {
+        is-booked: false,
+        current-rental-id: u0,
+        booked-until-block: u0
       }
     )
 
@@ -118,7 +137,7 @@
   )
 )
 
-;; Create a rental booking
+;; Create a rental booking with simplified availability check
 (define-public (create-rental-booking
   (item-id uint)
   (start-block uint)
@@ -126,6 +145,7 @@
 )
   (let (
     (item (unwrap! (map-get? rental-items { item-id: item-id }) ERR-ITEM-NOT-FOUND))
+    (booking-status (unwrap! (map-get? item-booking-status { item-id: item-id }) ERR-ITEM-NOT-FOUND))
     (end-block (- (+ start-block duration-blocks) u1))
     (total-cost (* (get daily-rate item) duration-blocks))
     (rental-id (var-get next-rental-id))
@@ -135,8 +155,11 @@
     (asserts! (> duration-blocks u0) ERR-INVALID-DURATION)
     (asserts! (>= start-block stacks-block-height) ERR-INVALID-DURATION)
 
-    ;; Check for booking conflicts - simplified version
-    (asserts! (try! (check-booking-availability item-id start-block end-block)) ERR-ITEM-NOT-AVAILABLE)
+    ;; Simple availability check - item must not be currently booked or booking must be expired
+    (asserts! (or
+      (not (get is-booked booking-status))
+      (< (get booked-until-block booking-status) start-block)
+    ) ERR-ITEM-NOT-AVAILABLE)
 
     ;; Transfer payment (rental cost + damage deposit)
     (try! (stx-transfer? (+ total-cost (get damage-deposit item)) tx-sender (get owner item)))
@@ -158,42 +181,18 @@
       }
     )
 
-    ;; Record the active booking
-    (map-set active-bookings
-      { item-id: item-id, rental-id: rental-id }
-      { start-block: start-block, end-block: end-block }
+    ;; Update booking status
+    (map-set item-booking-status
+      { item-id: item-id }
+      {
+        is-booked: true,
+        current-rental-id: rental-id,
+        booked-until-block: end-block
+      }
     )
 
     (var-set next-rental-id (+ rental-id u1))
     (ok rental-id)
-  )
-)
-
-;; Check booking availability (simplified implementation)
-(define-private (check-booking-availability (item-id uint) (start-block uint) (end-block uint))
-  (let ((rental-id u1))
-    (if (< rental-id (var-get next-rental-id))
-      (match (map-get? active-bookings { item-id: item-id, rental-id: rental-id })
-        booking (if (ranges-overlap start-block end-block (get start-block booking) (get end-block booking))
-                  (ok false)  ;; Conflict found
-                  (check-booking-availability-iter item-id start-block end-block (+ rental-id u1)))
-        (check-booking-availability-iter item-id start-block end-block (+ rental-id u1))
-      )
-      (ok true)  ;; No conflicts found
-    )
-  )
-)
-
-;; Iterative availability checker
-(define-private (check-booking-availability-iter (item-id uint) (start-block uint) (end-block uint) (rental-id uint))
-  (if (< rental-id (var-get next-rental-id))
-    (match (map-get? active-bookings { item-id: item-id, rental-id: rental-id })
-      booking (if (ranges-overlap start-block end-block (get start-block booking) (get end-block booking))
-                (ok false)  ;; Conflict found
-                (check-booking-availability-iter item-id start-block end-block (+ rental-id u1)))
-      (check-booking-availability-iter item-id start-block end-block (+ rental-id u1))
-    )
-    (ok true)  ;; No conflicts found
   )
 )
 
@@ -212,16 +211,24 @@
       })
     )
 
-    ;; Remove from active bookings
-    (map-delete active-bookings { item-id: (get item-id booking), rental-id: rental-id })
-
-    ;; Return damage deposit minus damage fee to renter
-    (let ((refund-amount (- (get damage-deposit booking) damage-fee)))
-      (if (> refund-amount u0)
-        (try! (stx-transfer? refund-amount (as-contract tx-sender) (get renter booking)))
-        (ok true)
+    ;; Clear booking status if this is the current booking
+    (let ((booking-status (unwrap! (map-get? item-booking-status { item-id: (get item-id booking) }) ERR-ITEM-NOT-FOUND)))
+      (if (is-eq (get current-rental-id booking-status) rental-id)
+        (map-set item-booking-status
+          { item-id: (get item-id booking) }
+          {
+            is-booked: false,
+            current-rental-id: u0,
+            booked-until-block: u0
+          }
+        )
+        true
       )
     )
+
+    ;; Return damage deposit minus damage fee to renter
+    (and (> (- (get damage-deposit booking) damage-fee) u0)
+         (is-ok (stx-transfer? (- (get damage-deposit booking) damage-fee) (as-contract tx-sender) (get renter booking))))
 
     (ok true)
   )
@@ -246,16 +253,24 @@
       })
     )
 
-    ;; Remove from active bookings
-    (map-delete active-bookings { item-id: (get item-id booking), rental-id: rental-id })
-
-    ;; Return damage deposit minus damage fee to renter
-    (let ((refund-amount (- (get damage-deposit booking) damage-fee)))
-      (if (> refund-amount u0)
-        (try! (stx-transfer? refund-amount (as-contract tx-sender) (get renter booking)))
-        (ok true)
+    ;; Clear booking status if this is the current booking
+    (let ((booking-status (unwrap! (map-get? item-booking-status { item-id: (get item-id booking) }) ERR-ITEM-NOT-FOUND)))
+      (if (is-eq (get current-rental-id booking-status) rental-id)
+        (map-set item-booking-status
+          { item-id: (get item-id booking) }
+          {
+            is-booked: false,
+            current-rental-id: u0,
+            booked-until-block: u0
+          }
+        )
+        true
       )
     )
+
+    ;; Return damage deposit minus damage fee to renter
+    (and (> (- (get damage-deposit booking) damage-fee) u0)
+         (is-ok (stx-transfer? (- (get damage-deposit booking) damage-fee) (as-contract tx-sender) (get renter booking))))
 
     (ok true)
   )
@@ -273,13 +288,21 @@
       (get renter booking)
     ))
 
-    ;; Mark as returned and remove from active bookings
+    ;; Mark as returned
     (map-set rental-bookings
       { rental-id: rental-id }
       (merge booking { is-returned: true })
     )
 
-    (map-delete active-bookings { item-id: (get item-id booking), rental-id: rental-id })
+    ;; Clear booking status
+    (map-set item-booking-status
+      { item-id: (get item-id booking) }
+      {
+        is-booked: false,
+        current-rental-id: u0,
+        booked-until-block: u0
+      }
+    )
 
     (ok true)
   )
@@ -298,7 +321,7 @@
   )
 )
 
-;; Read-only functions
+;; Read-only functions (no interdependencies)
 
 ;; Get rental item details
 (define-read-only (get-rental-item (item-id uint))
@@ -308,6 +331,11 @@
 ;; Get rental booking details
 (define-read-only (get-rental-booking (rental-id uint))
   (map-get? rental-bookings { rental-id: rental-id })
+)
+
+;; Get item booking status
+(define-read-only (get-item-booking-status (item-id uint))
+  (map-get? item-booking-status { item-id: item-id })
 )
 
 ;; Calculate rental cost
@@ -339,12 +367,19 @@
   )
 )
 
-;; Simple availability check for external queries
+;; Simple availability check - no function dependencies
 (define-read-only (check-item-availability (item-id uint) (start-block uint) (end-block uint))
-  (let ((item (unwrap! (map-get? rental-items { item-id: item-id }) false)))
-    (if (get is-active item)
-      (unwrap-panic (check-booking-availability item-id start-block (- end-block u1)))
+  (match (map-get? rental-items { item-id: item-id })
+    item (if (get is-active item)
+      (match (map-get? item-booking-status { item-id: item-id })
+        booking-status (or
+          (not (get is-booked booking-status))
+          (< (get booked-until-block booking-status) start-block)
+        )
+        true
+      )
       false
     )
+    false
   )
 )
